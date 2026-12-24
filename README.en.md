@@ -17,6 +17,14 @@
 
 A [DeepSeek Harness](https://github.com/deepseek-ai) plugin that puts **[Jev](https://typesafe.ai)** inside a long session and judges things before they reach the context.
 
+## Upgrading to 0.2.0
+
+- **Gate changes.** Missing or blank evidence yields local `not_addressed`. Pasted text permits at most `review`. Only the latest trusted verifier output in the same agent turn is eligible for `auto`. Configure both `trustedTools` and `upload.tools` on the mount row, then pass the notice's `evidenceRef` alone. No tool is trusted by default. Only authorize constrained verifiers. Avoid general shells and web tools. Provenance cannot establish test coverage. The gate is advisory.
+- **Uploads.** Automatic tool uploads require `upload.tools`, initially read, grep, glob, web_fetch and web_search. Every judgment checks common secret patterns and case-insensitive substrings from `upload.exclude`. An empty tool list disables automatic tool uploads. Skill suggestions and explicit calls remain independent. Filters cannot identify every secret.
+- **Ranking.** The default is `prune.strategy: legacy`. Experimental `bm25` ranks locally. Experimental `hybrid` skips remote ranking only for a simple identifier lookup with a unique hit and otherwise uses reciprocal rank fusion. Both charge text and omission markers to `prune.maxTokens` (default 2048), protecting errors and identifiers. Overflow, insufficient savings and failure leave the original intact. Screening can still call separately. Start with `prune.shadow: true`. Pinning `model: jev-1.16.0` disables tool overrides. The default remains `jev-latest`.
+- **Optional recall.** Enable `recall: true` for `jev_recall`, using `resultId` and optional `offset` and `maxTokens` for paging. References expire after five minutes and work only within the same agent turn. Memory holds up to 32 entries of at most 128000 UTF-16 units each. Treat recalled data as untrusted.
+- **Offline evaluation.** Run `npm run benchmark` from source. See [methodology](docs/benchmark.md). Jev arms require recorded results. DSH checks cover patch composition on 0.3.0-rc.5 and tool schemas on 0.4.0-alpha.1. Full desktop operation remains untested.
+
 ## What it is like: a triage desk for the model
 
 A hospital triage desk hears your symptoms and decides, in seconds, which department you most likely belong in. It does not know what is wrong with you, and it does not treat you — once you are triaged, the real work goes to a specialist.
@@ -76,7 +84,7 @@ That command **installs the package and registers it as a profile layer**: this 
 
 ## Configure the API key
 
-**With no key the plugin is completely inert**: it mounts, nothing takes effect, and it makes **no network request at all**. Any one of three ways works, and none needs a restart:
+**Without a key there are no remote requests.** Local opt-ins still work. Any one of three ways works, and none needs a restart:
 
 1. **Already using Jev — nothing to configure.** The variable it reads is the official SDK's `TYPESAFE_API_KEY`.
 2. **Settings → Plugins → `dsh-jev-tools`** and paste it; the key is written through DSH's credential store and is never echoed back.
@@ -94,7 +102,7 @@ Get a key at <https://console.typesafe.ai/keys>.
 | The judgment ledger under `$DSH_HOME/storages/dsh_jev_tools/` | — |
 | Session logs, conversation history, file paths, and every tool result **not selected for judging** | — |
 | — | The **body of a pruned tool result**, plus the current request text |
-| — | Injection screening: the **fetched page body**, plus the current request text |
+| — | Screening sends the **page body**. Joint pruning includes the task. |
 | — | Skill suggestion: the current request text, plus skill names and descriptions |
 | — | **`jev_ask`'s `state`**, plus the question text you hand it |
 | — | **`jev_gate`'s `request` / `claims` / `evidence` / `artifact`** |
@@ -178,7 +186,7 @@ The plugin follows your language in both directions with no configuration: the s
 
 ```bash
 npm install --cache .npm-cache   # very few dependencies
-npm test                         # builds first, then runs 263 tests (node --test, no test framework)
+npm test                         # builds first, then runs 276 tests (node --test, no test framework)
 node scripts/check-tarball.mjs   # asserts the published tarball carries no local state and nothing is missing
 node scripts/release-notes.ts 0.1.8  # preview a version's GitHub Release body (the workflow calls this on release)
 npm run trigger-rate             # trigger rates from local session logs — no key, no network
@@ -200,7 +208,7 @@ The full process, failure handling and recovery steps are in **[RELEASING.md](ht
 
 ## Security
 
-With the plugin enabled, **tool output and fetched pages leave the machine** (the destination is whatever `baseUrl` resolves to); with no key configured it is completely inert and makes no request. The key comes from the DSH credentials service or an environment variable, has **no file-based store**, and is never echoed. This points at the document that spells out what goes where, and which failure paths are deliberately fail-open or fail-closed — report a vulnerability through the private channel, not a public issue.
+With the plugin enabled, **tool output and fetched pages leave the machine** (the destination is whatever `baseUrl` resolves to); with no key configured it makes no request. The key comes from the DSH credentials service or an environment variable, has **no file-based store**, and is never echoed. This points at the document that spells out what goes where, and which failure paths are deliberately fail-open or fail-closed — report a vulnerability through the private channel, not a public issue.
 
 Reporting, the data-boundary table, and in/out of scope: [SECURITY.md](https://github.com/HorusJiang/dsh-jev-tools/blob/main/SECURITY.md)
 

@@ -8,8 +8,7 @@
 #   5. a judgment ledger persisted through the storage domain
 #
 # Requires TYPESAFE_API_KEY (environment variable or the settings card).
-# With no key configured the plugin still mounts, every capability stays
-# completely inert, and no network request is made.
+# Without a key there are no remote requests. Local ranking and recall are opt-in.
 #
 # Privacy: once a key is configured, tool-result and fetched-page content is sent
 # to the configured System One endpoint (api.typesafe.ai unless `baseUrl` names a

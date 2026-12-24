@@ -17,6 +17,14 @@
 
 一个 [DeepSeek Harness](https://github.com/deepseek-ai) 插件：把 **[Jev](https://typesafe.ai)** 接进长会话，在工具结果进入上下文之前做判定。
 
+## 0.2.0 升级说明
+
+- **闸门行为变化**。缺失或空白证据在本地返回 `not_addressed`。粘贴文本最多得到 `review`。只有当前智能体本轮最新的可信验证工具结果才可能获得 `auto`。在挂载行中同时设置 `trustedTools` 和 `upload.tools`，将通知里的 `evidenceRef` 单独交给闸门。默认不信任任何工具。只授权输出受控的验证器，避免通用终端和网页。结果来源不能证明测试覆盖度，闸门也不强制宿主停止。
+- **上传范围**。自动上传还需通过 `upload.tools`，默认允许 read、grep、glob、web_fetch、web_search。所有判定都检查常见密钥特征及 `upload.exclude` 中的大小写不敏感子串。设置空工具列表可关闭自动工具结果上传，技能建议和显式请求仍独立运行。过滤无法识别全部隐私数据。
+- **策略选择**。默认 `prune.strategy: legacy`。实验选项 `bm25` 在本地排序，`hybrid` 仅在简单标识符查询唯一命中时跳过远程排序，其余用倒数排名融合。两者按 `prune.maxTokens`（默认 2048）计算文本及省略标记，保护错误与标识符。超出保护预算、节省不足或失败时保留原文。筛查仍可能单独请求。建议先用 `prune.shadow: true`。固定 `model: jev-1.16.0` 后工具不能覆盖该版本，默认仍为 `jev-latest`。
+- **可选回取**。`recall: true` 开启 `jev_recall`，按 `resultId` 和可选的 `offset`、`maxTokens` 分页。仅本轮同一智能体可读，引用五分钟失效，内存最多 32 条，每条最多 128000 个 UTF-16 码元。回取内容仍须当作不可信数据。
+- **离线评测**。在源码目录运行 `npm run benchmark`，详见 [评测方法](docs/benchmark.md)。没有真实回放时跳过 Jev 组。DSH 0.3.0-rc.5 已验证补丁合成，0.4.0-alpha.1 已验证工具 schema，未做完整桌面端验收。
+
 ## 它像什么：大模型的预诊台
 
 医院的预诊台听你说症状，几秒钟判断你大概率该挂哪个科。它不知道你得的是什么病，也不给你治病——分诊完，具体的活儿交给专科。
@@ -76,7 +84,7 @@ dsh plugin --profile web add dsh-jev-tools
 
 ## 配置 API key
 
-**没配 key 时插件完全惰性**：正常挂载、所有能力都不生效、**不发任何网络请求**。三种方式任选一种，都不用重启：
+**没配 key 时不发任何网络请求**，可选本地功能仍可使用。三种方式任选一种，都不用重启：
 
 1. **已在用 Jev 的人零配置**——插件读的就是官方 SDK 的 `TYPESAFE_API_KEY`。
 2. **设置 → 插件 → `dsh-jev-tools`** 粘贴保存；密钥经 DSH 凭据域写入，不会回显。
@@ -94,7 +102,7 @@ key 在 <https://console.typesafe.ai/keys> 申请。
 | `$DSH_HOME/storages/dsh_jev_tools/` 下的判定台账 | — |
 | 会话日志、对话历史、文件路径，以及所有**未被选中判定**的工具结果 | — |
 | — | **被精简的工具输出正文**，以及当前任务文本 |
-| — | 注入筛查：**抓取到的页面正文**，以及当前任务文本 |
+| — | 注入筛查发送**抓取到的页面正文**，联合剪枝时才带任务文本 |
 | — | 技能推荐：当前任务文本，以及技能目录的名称与描述 |
 | — | **`jev_ask` 的 `state`**，以及你交给它的问题文本 |
 | — | **`jev_gate` 的 `request` / `claims` / `evidence` / `artifact`** |
@@ -178,7 +186,7 @@ npm run measure -- samples.jsonl # 有标注（{p, y}）的数据：准确率、
 
 ```bash
 npm install --cache .npm-cache   # 依赖极少
-npm test                         # 先构建，再跑 263 个测试（node --test，无测试框架依赖）
+npm test                         # 先构建，再跑 276 个测试（node --test，无测试框架依赖）
 node scripts/check-tarball.mjs   # 断言发布包里既没有本机状态、也不缺该有的文件（CI 与发布前都跑）
 node scripts/release-notes.ts 0.1.8  # 预览某个版本的 GitHub Release 正文（发布时由 workflow 调用）
 npm run trigger-rate             # 从本地会话日志统计触发率，无需 key、无网络
@@ -200,7 +208,7 @@ npm run measure -- --ledger      # 读本机持久化台账，报告相对 DSH �
 
 ## 安全
 
-启用后**工具输出与抓取到的页面会离开本机**（目的地由 `baseUrl` 决定）；未配置 key 时插件完全惰性、不发任何请求。key 走 DSH 凭据服务或环境变量，**没有文件形式的存储**，也从不回显。指向下面这份文档是因为它写清了「什么发到哪里」，以及哪些失败路径是刻意 fail-open / fail-closed 的——报告漏洞请走私密通道，不要开公开 issue。
+启用后**工具输出与抓取到的页面会离开本机**（目的地由 `baseUrl` 决定）；未配置 key 时不发任何请求。key 走 DSH 凭据服务或环境变量，**没有文件形式的存储**，也从不回显。指向下面这份文档是因为它写清了「什么发到哪里」，以及哪些失败路径是刻意 fail-open / fail-closed 的——报告漏洞请走私密通道，不要开公开 issue。
 
 漏洞报告流程、数据边界表与 in/out of scope：[SECURITY.md](https://github.com/HorusJiang/dsh-jev-tools/blob/main/SECURITY.md)
 
