@@ -1,8 +1,14 @@
 /** Check values before JSON escaping can hide paths or line breaks. */
 export function sensitive (value: unknown, exclude: readonly string[] = []): boolean {
-  const blocked = /(?:^|[\\/\s"'])\.(?:env(?:\b|_)|ssh\b|aws\b|npmrc\b|netrc\b|git-credentials\b)|\b(?:id_rsa|id_ed25519|credentials\.json)\b|-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:sk-[\w-]{16,}|gh[pousr]_\w{20,}|npm_\w{20,}|AKIA[A-Z0-9]{16}|bearer\s+\S{8,})|(?:password|api[_-]?key|access[_-]?token|authorization|secret)["']?\s*[:=]\s*\S/i
+  const blocked = [
+    /(?:^|[\\/\s"'])\.(?:env(?:\b|_)|ssh\b|aws\b|npmrc\b|netrc\b|git-credentials\b)/i,
+    /\b(?:id_rsa|id_ed25519|credentials\.json)\b/i,
+    /-----BEGIN [\w ]*PRIVATE KEY-----/i,
+    /\b(?:sk-[\w-]{16,}|gh[pousr]_\w{20,}|npm_\w{20,}|AKIA[A-Z0-9]{16}|bearer\s+\S{8,})/i,
+    /(?:password|api[_-]?key|access[_-]?token|authorization|secret)["']?\s*[:=]\s*\S/i,
+  ]
   const denied = exclude.filter(Boolean).map(s => s.toLowerCase())
-  const check = (s: string): boolean => blocked.test(s) || denied.some(part => s.toLowerCase().includes(part))
+  const check = (s: string): boolean => blocked.some(pattern => pattern.test(s)) || denied.some(part => s.toLowerCase().includes(part))
   const visit = (v: unknown, depth: number): boolean => {
     if (depth > 64) return true
     if (typeof v === 'string') return check(v)

@@ -497,7 +497,10 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
       if (!local || !task || !info) return decision
       const selected = pack(chunks, bm25(texts, task), config.maxTokens, info.protect, lang)
       const saving = selected ? 1 - selected.keptTokens / originalTokens : 0
-      const reason = !selected ? 'overflow' : saving < config.minSaving ? 'no-saving' : config.shadow ? 'shadow' : undefined
+      let reason: SkipReason | undefined
+      if (!selected) reason = 'overflow'
+      else if (saving < config.minSaving) reason = 'no-saving'
+      else if (config.shadow) reason = 'shadow'
       const count = selected?.keep.filter(Boolean).length ?? 0
       deps.ledger.record({ ts: deps.now(), agentId, feature: 'prune', backendId: 'bm25', model: '',
         latencyMs: deps.now() - started, originalTokens, keptTokens: selected?.keptTokens,
@@ -674,7 +677,7 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
     const relevance: number[] = []
     for (let i = 0; i < chunks.length; i += 1) {
       const answer = judged.answers[`s${i}`]
-      if (answer === undefined || answer.type !== 'noul' || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
+      if (answer?.type !== 'noul' || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
         return skip('malformed-response', { originalTokens })
       }
       relevance.push(answer.noul)

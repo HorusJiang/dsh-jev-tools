@@ -129,6 +129,28 @@ export async function postJson (request: PostRequest, deps: HttpDeps = {}): Prom
   return result
 }
 
+async function decode (response: Response, attempt: number): Promise<HttpOutcome> {
+  if (response.ok) {
+    let body: unknown
+    try {
+      body = await response.json()
+    } catch (error) {
+      return { kind: 'error', problem: 'server', message: `响应不是合法 JSON：${String(error)}`, status: response.status, attempt }
+    }
+    return { kind: 'ok', status: response.status, body }
+  }
+
+  const problem = problemFor(response.status)
+  const detail = await readErrorDetail(response)
+  return {
+    kind: 'error',
+    problem,
+    message: detail === '' ? `HTTP ${response.status}` : `HTTP ${response.status}：${detail}`,
+    status: response.status,
+    attempt,
+  }
+}
+
 async function attemptPost (request: PostRequest, deps: HttpDeps): Promise<HttpOutcome> {
   const doFetch = deps.fetchImpl ?? fetch
   const sleep = deps.sleep ?? defaultSleep
@@ -160,26 +182,10 @@ async function attemptPost (request: PostRequest, deps: HttpDeps): Promise<HttpO
       continue
     }
 
-    if (response.ok) {
-      let body: unknown
-      try {
-        body = await response.json()
-      } catch (error) {
-        return { kind: 'error', problem: 'server', message: `响应不是合法 JSON：${String(error)}`, status: response.status, attempt }
-      }
-      return { kind: 'ok', status: response.status, body }
-    }
-
-    const problem = problemFor(response.status)
-    const detail = await readErrorDetail(response)
-    last = {
-      kind: 'error',
-      problem,
-      message: detail === '' ? `HTTP ${response.status}` : `HTTP ${response.status}：${detail}`,
-      status: response.status,
-      attempt,
-    }
-
+    const result = await decode(response, attempt)
+    if (result.kind === 'ok') return result
+    last = result
+    const problem = result.problem
     const limit = RETRY_LIMIT[problem]
     if (limit === undefined || attempt > limit) return last
     await backoff(sleep, attempt, parseRetryAfter(response.headers), request.signal)

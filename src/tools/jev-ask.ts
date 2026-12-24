@@ -171,6 +171,9 @@ export function createJevAskTool (deps: JevAskDeps): ToolDefinitionLike {
 
       // Everything the vendor's documentation warns about is checked here,
       // before the content leaves the machine.
+      if (/^jev-\d+\.\d+\.\d+$/.test(settings.model) && request.model && request.model !== settings.model) {
+        return declined('invalid-request', 'The configured model is pinned.', lang, agentId)
+      }
       const violations = validateRequest(request)
       if (violations.length > 0) {
         return declined('invalid-request', violations.map(v => v.detail).join('; '), lang, agentId)
@@ -196,9 +199,6 @@ export function createJevAskTool (deps: JevAskDeps): ToolDefinitionLike {
         }
       }
 
-      if (/^jev-\d+\.\d+\.\d+$/.test(settings.model) && request.model && request.model !== settings.model) {
-        return declined('invalid-request', 'The configured model is pinned.', lang, agentId)
-      }
       const model = request.model ?? settings.model
       const started = deps.now()
       let judged

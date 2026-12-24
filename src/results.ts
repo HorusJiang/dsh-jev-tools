@@ -9,7 +9,7 @@ export function createResults (turn: (agent: string) => number | undefined, now 
   const latest = createMemo<string>(32)
   function get (agent: string, id: string) {
     const row = entries.get(id)
-    if (row && row.agent === agent && row.turn === turn(agent) && now() < row.expires) return row
+    if (row?.agent === agent && row.turn === turn(agent) && now() < row.expires) return row
     return undefined
   }
   return {

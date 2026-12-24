@@ -364,6 +364,9 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
         ...(typeof args.model === 'string' && args.model !== '' ? { model: args.model } : {}),
       }
 
+      if (/^jev-\d+\.\d+\.\d+$/.test(settings.model) && request.model && request.model !== settings.model) {
+        return declined('invalid-request', 'The configured model is pinned.', lang, agentId)
+      }
       const violations = validateRequest(request)
       if (violations.length > 0) {
         return declined('invalid-request', violations.map(v => v.detail).join('; '), lang, agentId)
@@ -391,9 +394,6 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
         }
       }
 
-      if (/^jev-\d+\.\d+\.\d+$/.test(settings.model) && request.model && request.model !== settings.model) {
-        return declined('invalid-request', 'The configured model is pinned.', lang, agentId)
-      }
       const model = request.model ?? settings.model
       const started = deps.now()
       let judged

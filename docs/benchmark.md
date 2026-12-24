@@ -28,7 +28,7 @@ Review multi-fact cases in shadow mode before deployment.
 
 ## Replay / 回放
 
-Supply a local JSON array with `npm run benchmark -- path/to/cases.json`.
+Supply a local JSON array with `Get-Content -Raw path/to/cases.json | node scripts/benchmark.mjs --stdin`.
 An illustrative fixture follows. Its scores are synthetic. Do not publish confidential traces.
 
 ```json
