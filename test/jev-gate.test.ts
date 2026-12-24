@@ -35,6 +35,7 @@ function harness (options: { answers?: Answers, throwOnJudge?: boolean, key?: Cr
   cache.remember('agent-1', 'check the delivery')
   const settings = resolveSettings(undefined)
   const tool: ToolDefinitionLike = createJevGateTool({
+    evidence: (_, id) => id === 'trusted' ? REQUEST.evidence : undefined,
     settings: () => settings,
     credentials: () => options.key ?? KEYED,
     backendFor: () => ({
@@ -86,7 +87,7 @@ const REQUEST = {
 
 test('every claim verified at high confidence is the only route to auto', async () => {
   const { tool, requests } = harness({ answers: { c0: verified(1), c1: verified(0.99) } })
-  const result = await gate(tool, REQUEST)
+  const result = await gate(tool, { ...REQUEST, evidence: undefined, evidenceRef: 'trusted' })
 
   assert.equal(result.ok, true)
   assert.equal(result.action, 'auto')
@@ -98,7 +99,7 @@ test('every claim verified at high confidence is the only route to auto', async 
 
 test('an artifact is judged against the request when one is supplied', async () => {
   const { tool, requests } = harness({ answers: { c0: verified(1), artifact: meets(0.97) } })
-  const result = await gate(tool, { ...REQUEST, claims: [REQUEST.claims[0]!], artifact: 'diff --git a/src/parse.ts' })
+  const result = await gate(tool, { ...REQUEST, evidence: undefined, evidenceRef: 'trusted', claims: [REQUEST.claims[0]!], artifact: 'diff --git a/src/parse.ts' })
 
   assert.equal(Object.keys(requests[0]!.questions).includes('artifact'), true)
   assert.equal(result.action, 'auto')
@@ -171,7 +172,7 @@ test('a claim answered with an unreadable type escalates too', async () => {
 
 test('an unreadable artifact answer escalates', async () => {
   const { tool } = harness({ answers: { c0: verified(1) } })
-  const result = await gate(tool, { request: REQUEST.request, claims: [REQUEST.claims[0]!], artifact: 'a diff' })
+  const result = await gate(tool, { request: REQUEST.request, claims: [REQUEST.claims[0]!], evidence: REQUEST.evidence, artifact: 'a diff' })
   assert.equal(result.action, 'escalate')
   assert.deepEqual(result.artifact, { probability: 0, action: 'escalate' })
 })
@@ -226,7 +227,7 @@ test('a disabled plugin escalates rather than silently approving', async () => {
   assert.equal(result.action, 'escalate')
   assert.equal(result.problem, 'disabled')
   // And the enabled one still works, so the assertion above is about settings.
-  assert.equal((await gate(tool, REQUEST)).action, 'auto')
+  assert.equal((await gate(tool, REQUEST)).action, 'review')
 })
 
 // ── refusals ────────────────────────────────────────────────────────────────
@@ -264,8 +265,7 @@ test('no evidence means every claim can only come back not_addressed', async () 
   const { tool, requests } = harness({ answers: { c0: notAddressed(1), c1: notAddressed(1) } })
   const result = await gate(tool, { request: REQUEST.request, claims: REQUEST.claims })
 
-  // The instruction still tells the model to answer from evidence only.
-  assert.match(JSON.stringify(requests[0]!.questions['c0']), /evidence/)
+  assert.equal(requests.length, 0)
   assert.equal(result.action, 'review')
   assert.match(String(result.report), /not_addressed/)
 })
@@ -289,7 +289,7 @@ test('the report is rendered in the conversation\u2019s language', async () => {
   assert.match(String(result.report), /Jev 闸门/)
   // The report names claims by the id the caller chose; the caller already has
   // the text, and repeating it would double the report's size for no gain.
-  assert.match(String(result.report), /c0 verified/)
+  assert.match(String(result.report), /c0 not_addressed/)
   assert.match(String(result.report), /未提供 evidence/)
 })
 
@@ -335,4 +335,16 @@ test('a refusal is recorded against the calling agent', async () => {
   assert.equal(record?.feature, 'tool')
   assert.equal(record?.outcome, 'skipped')
   assert.equal(record?.agentId, 'agent-1')
+})
+
+test('missing, blank, forged and untrusted evidence cannot auto-approve', async () => {
+  const { tool, requests } = harness({ answers: { c0: verified(1), c1: verified(1) } })
+  for (const evidence of [undefined, null, 1, '', '  ']) {
+    const result = await gate(tool, { ...REQUEST, evidence })
+    assert.equal(result.action, 'review')
+    assert.match(String(result.report), /not_addressed/)
+  }
+  assert.equal((await gate(tool, { ...REQUEST, evidenceRef: 'fake', evidence: undefined })).action, 'escalate')
+  assert.equal(requests.length, 0)
+  assert.equal((await gate(tool, REQUEST)).action, 'review')
 })

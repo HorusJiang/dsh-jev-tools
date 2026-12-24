@@ -64,6 +64,7 @@ import type { Ledger } from '../ledger.js'
 
 /** Dependencies the tool needs. */
 export interface JevGateDeps {
+  readonly evidence?: (agent: string, ref: string) => string | undefined
   readonly settings: () => JevSettings
   readonly credentials: () => CredentialsService | undefined
   readonly backendFor: (apiKey: string, model: string) => DecisionBackend
@@ -152,7 +153,7 @@ function readClaim (id: string, claim: string, answer: Answer | undefined, autoA
   if (answer === undefined || answer.type !== 'choice' || !VERDICTS.includes(answer.choice as typeof VERDICTS[number])) {
     return { id, claim, verdict: 'unknown', action: 'escalate' }
   }
-  const confidence = Number.isFinite(answer.confidence) ? answer.confidence : undefined
+  const confidence = Number.isFinite(answer.confidence) && answer.confidence >= 0 && answer.confidence <= 1 ? answer.confidence : undefined
   if (confidence === undefined) return { id, claim, verdict: answer.choice, action: 'escalate' }
   if (answer.choice === 'contradicted') {
     // A contradicted claim is the finding this tool exists for; a confident one
@@ -222,7 +223,7 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
       'Check a delivery before calling it done. Give it the original request, the completion claims you '
       + 'are about to make, and the evidence actually supplied (test output, command output). It returns '
       + 'one verdict per claim — verified, contradicted, or not_addressed — plus one action: auto, review '
-      + 'or escalate. Claims are checked against `evidence` only; a claim with no evidence can only come '
+      + 'or escalate. Only a trusted evidenceRef permits auto; a claim with no evidence can only come '
       + 'back not_addressed. Never returns auto when the input had to be truncated or an answer could not '
       + 'be read. It judges what you hand it: it runs no tests and applies no patch.',
     parameters: {
@@ -239,6 +240,7 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
           description: 'The completion claims to check, one per string — for example "the test suite '
             + 'passes" or "empty input is handled". Up to 16.',
         },
+        evidenceRef: { type: 'string', description: 'Latest trusted tool result ID in this turn. Required for auto. Pasted text alone only permits review.' },
         evidence: {
           type: 'string',
           description: 'The evidence that actually exists: test output, command output, file contents. '
@@ -252,7 +254,7 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
           type: 'number',
           description: `Confidence at or above which a verified claim stands on its own. Default ${DEFAULT_AUTO_ACCEPT}.`,
         },
-        model: { type: 'string', description: 'Override the configured model for this call.' },
+        model: { type: 'string', description: 'Select a model when the configured version is not pinned.' },
       },
       required: ['request', 'claims'],
       additionalProperties: false,
@@ -279,7 +281,7 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
 
     async execute (rawArgs, exec) {
       const args = (rawArgs ?? {}) as {
-        request?: unknown, claims?: unknown, evidence?: unknown,
+        request?: unknown, claims?: unknown, evidence?: unknown, evidenceRef?: unknown,
         artifact?: unknown, autoAccept?: unknown, model?: unknown,
       }
       const settings = deps.settings()
@@ -306,14 +308,25 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
           lang, agentId)
       }
       const autoAccept = typeof args.autoAccept === 'number' && args.autoAccept >= 0 && args.autoAccept <= 1
-        ? args.autoAccept
+        ? Math.max(args.autoAccept, DEFAULT_AUTO_ACCEPT)
         : DEFAULT_AUTO_ACCEPT
 
       // Clamp before building: oversize input is truncated *and* recorded as
       // truncation, which is what forbids `auto` below.
       const claimList = args.claims as string[]
       const requestField = clamp(args.request)
-      const evidenceField = typeof args.evidence === 'string' ? clamp(args.evidence) : undefined
+      const referenced = typeof args.evidenceRef === 'string' ? deps.evidence?.(agentId, args.evidenceRef) : undefined
+      if (args.evidenceRef !== undefined && (!referenced?.trim() || args.evidence !== undefined)) {
+        return declined('invalid-request', 'Supply one current trusted evidenceRef without pasted evidence.', lang, agentId)
+      }
+      const evidence = referenced ?? args.evidence
+      if (typeof evidence !== 'string' || !evidence.trim()) {
+        const claims = claimList.map((claim, i) => ({ id: 'c' + i, claim, verdict: 'not_addressed', action: 'review' }))
+        const header = t(lang, 'gate.header', { action: 'review', claims: claims.length, model: 'local', tokens: 0 })
+        return { ok: true, claims, action: 'review', reasonCodes: ['claims_not_addressed'], truncated: false,
+          report: [header, ...claims.map(c => c.id + ' not_addressed'), t(lang, 'gate.noEvidence')].join('\n') }
+      }
+      const evidenceField = clamp(evidence)
       const artifactField = typeof args.artifact === 'string' && args.artifact.trim() !== ''
         ? clamp(args.artifact)
         : undefined
@@ -378,6 +391,9 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
         }
       }
 
+      if (/^jev-\d+\.\d+\.\d+$/.test(settings.model) && request.model && request.model !== settings.model) {
+        return declined('invalid-request', 'The configured model is pinned.', lang, agentId)
+      }
       const model = request.model ?? settings.model
       const started = deps.now()
       let judged
@@ -399,12 +415,13 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
 
       const readings = claimList.map((claim, index) =>
         readClaim(`c${index}`, claim, judged.answers[`c${index}`], autoAccept))
+        .map(r => r.action === 'auto' && referenced === undefined ? { ...r, action: 'review' as const } : r)
 
       const artifactAnswer = judged.answers['artifact']
       let artifact: { probability: number, action: GateAction } | undefined
       if (artifactField !== undefined) {
         if (artifactAnswer === undefined || artifactAnswer.type !== 'noul'
-          || !Number.isFinite(artifactAnswer.noul)) {
+          || !Number.isFinite(artifactAnswer.noul) || artifactAnswer.noul < 0 || artifactAnswer.noul > 1) {
           // Unreadable: escalate, for the same reason an unreadable claim does.
           artifact = { probability: 0, action: 'escalate' }
         } else {
@@ -432,6 +449,14 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
       const actions: GateAction[] = readings.map(reading => reading.action)
       if (artifact !== undefined) actions.push(artifact.action)
       if (truncated) actions.push('escalate')
+      if (referenced === undefined) {
+        actions.push('review')
+        reasonCodes.push('unverified_source')
+      }
+      if (referenced !== undefined && deps.evidence?.(agentId, args.evidenceRef as string) !== referenced) {
+        actions.push('escalate')
+        reasonCodes.push('expired_source')
+      }
       const action = readings.length === 0 && artifact === undefined ? 'escalate' : worst(actions)
       if (action === 'auto') reasonCodes.push('accepted')
 
@@ -448,7 +473,7 @@ export function createJevGateTool (deps: JevGateDeps): ToolDefinitionLike {
         }))
       }
       if (truncated) lines.push(t(lang, 'gate.truncated'))
-      if (evidenceField === undefined) lines.push(t(lang, 'gate.noEvidence'))
+      if (referenced === undefined) lines.push(t(lang, 'gate.unverified'))
 
       const header = t(lang, 'gate.header', {
         action,

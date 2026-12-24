@@ -50,6 +50,9 @@ import type {
   PostToolDecision, PostToolListener, ToolExecutionResultLike, ToolResultPrunerService,
 } from '../host.js'
 import { resolveApiKey } from '../credentials.js'
+import type { createResults } from '../results.js'
+import { bm25, fuse, signals } from '../rank.js'
+import { sensitive } from '../policy.js'
 import { fingerprint } from '../memo.js'
 import { noticeSource } from '../source.js'
 
@@ -81,7 +84,8 @@ export interface PruneDeps {
   readonly pruner: () => ToolResultPrunerService | undefined
   readonly cache: ContextCache
   readonly budget: Budget
-  readonly memo: Memo<readonly unknown[]>
+  readonly results?: ReturnType<typeof createResults>
+  readonly memo: Memo<PruneMemo>
   readonly ledger: Ledger
   /**
    * Where a decline that a reader has to know about is reported.
@@ -96,6 +100,10 @@ export interface PruneDeps {
 }
 
 /** One indivisible piece of the payload. */
+export interface PruneMemo {
+  keep: boolean[]
+  probability?: number
+}
 interface Chunk {
   readonly text: string
   readonly lines: number
@@ -256,6 +264,26 @@ export function reassemble (
   return parts.join('\n')
 }
 
+/** Charge omission markers and separators to the same budget as evidence. */
+export function pack (chunks: readonly Chunk[], scores: readonly number[], limit: number,
+  protect: readonly boolean[] = [], lang: Lang = 'en') {
+  const keep = chunks.map((_, i) => protect[i] ?? false)
+  const size = () => estimateTokens(reassemble(chunks, keep, [], lang))
+  if (size() > limit || chunks.length > 2048) return undefined
+  const order = chunks.map((_, i) => i).sort((a, b) => scores[b]! - scores[a]!)
+  // A final measurement enforces the ceiling.
+  let remaining = limit - size()
+  for (const i of order) {
+    if (keep[i] || chunks[i]!.tokens > remaining + 64) continue
+    keep[i] = true
+    const cost = size()
+    if (cost > limit) keep[i] = false
+    else remaining = limit - cost
+    if (remaining < 1) break
+  }
+  return keep.some(Boolean) ? { keep, keptTokens: size() } : undefined
+}
+
 /** Replace the text blocks of a payload with `text`, preserving everything else. */
 function withText (content: readonly unknown[], text: string): readonly unknown[] | undefined {
   const out: unknown[] = []
@@ -339,7 +367,7 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
     // return from here on is `downstream` rather than a fresh decision:
     // `next()` may only be called once, so a guard that needs to decline has
     // nothing left to call.
-    const downstream = await next()
+    let downstream = await next()
     if (downstream.kind === 'block') return downstream
     if ('value' in downstream && downstream.value !== undefined) {
       // A value-shaped accept cannot carry replacement content.
@@ -350,14 +378,35 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
     // master switch covers *both* responsibilities; `prune.enabled` covers only
     // pruning, and `screen.enabled` only screening.
     if (!settings.enabled) return downstream
-    if (result.isError) return downstream
+    if (exec.name.startsWith('jev_')) return downstream
     if (exec.signal.aborted) return downstream
 
     const effective = 'content' in downstream && Array.isArray(downstream.content)
       ? downstream.content
       : result.content
     const sourceText = textOf(effective)
+    const agentId = exec.agent?.id ?? ''
+    const trusted = settings.trustedTools.includes(exec.name)
+    const allowed = settings.upload.tools.includes(exec.name)
+    const privateData = (trusted || allowed) && sensitive([exec.arguments, sourceText], settings.upload.exclude)
+    if (trusted) deps.results?.invalidate(agentId)
+    if (result.isError) return downstream
+    const resultId = trusted && allowed && !privateData
+      ? deps.results?.save(agentId, sourceText, trusted) : undefined
+    const reference = resultId === undefined ? [] : [{
+      id: deps.newMessageId(), role: 'user', source: noticeSource('Jev result'),
+      content: [{ type: 'text', text: 'jev_gate evidenceRef=' + resultId }],
+    }]
+    const recallReference = (): unknown[] => {
+      if (trusted || !settings.recall || !allowed || privateData) return []
+      const id = deps.results?.save(agentId, sourceText, false)
+      return id ? [{ id: deps.newMessageId(), role: 'user', source: noticeSource('Jev recall'),
+        content: [{ type: 'text', text: 'jev_recall resultId=' + id }] }] : []
+    }
     const originalTokens = estimateTokens(sourceText)
+    if (reference.length) downstream = {
+      ...downstream, additionalContexts: [...(downstream.additionalContexts ?? []), ...reference],
+    }
     const withNotice = (content: readonly unknown[], ...messages: readonly unknown[]): PostToolDecision => ({
       kind: 'accept',
       content,
@@ -381,6 +430,7 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
      * listener has already delegated, so the only safe outcome is the one the
      * rest of the waterfall produced.
      */
+    let paid: { inputTokens?: number, model: string, requestedModel?: string } | undefined
     const skip = (
       reason: SkipReason,
       extra: Partial<{ originalTokens: number }> = {},
@@ -399,11 +449,11 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
         outcome: 'skipped',
         skip: reason,
         ...extra,
+        ...paid,
       })
       return pendingWarning === undefined ? downstream : withNotice(effective, pendingWarning)
     }
 
-    const agentId = exec.agent?.id ?? ''
     const task = deps.cache.task(agentId)
     // The conversation's own language, which is the signal that matters here: a
     // user reading an English session wants English output regardless of what
@@ -415,8 +465,14 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
     const prunable = config.enabled
       && config.toolAllowlist.includes(exec.name)
       && originalTokens > config.minTokens
+    const chunks = prunable ? chunkText(sourceText) : []
+    const taskBlocked = prunable && sensitive(task, settings.upload.exclude)
+    const canJudge = prunable && !taskBlocked && task !== undefined && task.trim().length >= config.minTaskChars && chunks.length >= 2
+    const texts = chunks.map(c => c.text)
+    const info = canJudge && config.strategy !== 'legacy' ? signals(texts, task!) : undefined
+    const local = info !== undefined && (config.strategy === 'bm25' || info.exact)
     const screenPlan = planScreening({
-      tool: exec.name, tokens: originalTokens, screen: screenConfig, pruneWillJudge: prunable,
+      tool: exec.name, tokens: originalTokens, screen: screenConfig, pruneWillJudge: canJudge && !local,
     })
 
     // ── screening with nothing to ride along with ────────────────────────────
@@ -425,18 +481,53 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
     // worth reporting even when pruning would decline this payload for reasons
     // of its own (too small, or a tool outside the pruning allowlist). It is the
     // only path that spends a request of its own.
-    if (screenPlan === 'only') {
+    if ((prunable || screenPlan) && (!allowed || privateData)) {
+      if (screenPlan && prunable) skip('privacy', { originalTokens }, 'screen')
+      return skip('privacy', { originalTokens }, prunable ? 'prune' : 'screen')
+    }
+    const baselineFor = (): { baselineKeptTokens?: number, baselineUnavailable?: BaselineUnavailable } => {
+      try {
+        const pruner = deps.pruner()
+        if (!pruner) return { baselineUnavailable: 'no-service' }
+        const result = pruner.pruneContent(effective)
+        return { baselineKeptTokens: result === null ? originalTokens : estimateTokens(textOf(result)) }
+      } catch { return { baselineUnavailable: 'error' } }
+    }
+    const applyLocal = (decision: PostToolDecision): PostToolDecision => {
+      if (!local || !task || !info) return decision
+      const selected = pack(chunks, bm25(texts, task), config.maxTokens, info.protect, lang)
+      const saving = selected ? 1 - selected.keptTokens / originalTokens : 0
+      const reason = !selected ? 'overflow' : saving < config.minSaving ? 'no-saving' : config.shadow ? 'shadow' : undefined
+      const count = selected?.keep.filter(Boolean).length ?? 0
+      deps.ledger.record({ ts: deps.now(), agentId, feature: 'prune', backendId: 'bm25', model: '',
+        latencyMs: deps.now() - started, originalTokens, keptTokens: selected?.keptTokens,
+        segments: chunks.length, segmentsKept: count, inputTokens: 0,
+        outcome: reason ? 'skipped' : 'judged', ...(reason ? { skip: reason } : baselineFor()) })
+      if (reason === 'overflow') return { ...decision, additionalContexts: [
+        ...(decision.additionalContexts ?? []), { id: deps.newMessageId(), role: 'user', source: noticeSource('Jev budget'),
+          content: [{ type: 'text', text: t(lang, 'skip.overflow') }] },
+      ] }
+      if (!selected || reason) return decision
+      const content = withText(effective, reassemble(chunks, selected.keep, effective, lang))
+      if (!content) return decision
+      return { kind: 'accept', content, additionalContexts: [
+        ...recallReference(),
+        notice(deps.newMessageId(), exec.name, originalTokens, selected.keptTokens, count, chunks.length, lang),
+        ...(decision.additionalContexts ?? []),
+      ] }
+    }
+    const screenOnly = async (): Promise<PostToolDecision> => {
       const turn = deps.cache.turn(agentId) ?? 0
-      const grant = deps.budget.tryConsume(agentId, turn)
-      if (!grant.ok) return skip(grant.reason, { originalTokens }, 'screen')
       const apiKey = await resolveApiKey(deps.credentials(), settings.apiKeyEnv)
       if (!apiKey.ok) return skip('no-key', { originalTokens }, 'screen')
+      const grant = deps.budget.tryConsume(agentId, turn)
+      if (!grant.ok) return skip(grant.reason, { originalTokens }, 'screen')
 
       const question = injectionQuestion('content')
       let screened
       try {
         screened = await deps.backendFor(apiKey.value, settings.model).judge({
-          state: { task, content: sourceText },
+          state: { content: sourceText },
           questions: { [INJECTION_ID]: question },
           model: settings.model,
         }, exec.signal)
@@ -461,8 +552,14 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
         deps.newMessageId(), exec.name, read.probability, lang))
     }
 
+    if (screenPlan === 'only') {
+      if (taskBlocked) skip('privacy', { originalTokens })
+      return applyLocal(await screenOnly())
+    }
+    if (local) return applyLocal(downstream)
     if (!config.enabled || !config.toolAllowlist.includes(exec.name)) return downstream
     if (originalTokens <= config.minTokens) return skip('too-small', { originalTokens })
+    if (taskBlocked) return skip('privacy', { originalTokens })
     if (task === undefined) return skip('no-task', { originalTokens })
     // A terse message carries no usable signal, so relevance judged against it
     // is noise. Measured in practice: a two-character follow-up produced an
@@ -471,14 +568,6 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
       return skip('task-too-vague', { originalTokens })
     }
 
-    const turn = deps.cache.turn(agentId) ?? 0
-    const grant = deps.budget.tryConsume(agentId, turn)
-    if (!grant.ok) return skip(grant.reason, { originalTokens })
-
-    const apiKey = await resolveApiKey(deps.credentials(), settings.apiKeyEnv)
-    if (!apiKey.ok) return skip('no-key', { originalTokens })
-
-    const chunks = chunkText(sourceText)
     if (chunks.length < 2) return skip('empty', { originalTokens })
 
     const model = settings.model
@@ -486,18 +575,31 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
     // character counts, so two different payloads of equal length would
     // otherwise share a key and one would be served the other's pruning.
     const key = fingerprint([
-      exec.name, JSON.stringify(exec.arguments ?? null), sourceText, task, model,
+      JSON.stringify([agentId, exec.name, exec.arguments, sourceText, task, model, settings.baseUrl, config, screenConfig]),
     ])
-    // The memo holds the *pruned* content, so it must not be consulted or
+    // The memo holds a selection mask, so it must not be consulted or
     // filled while shadow mode is on: a hit would serve the rewritten payload
     // that shadow mode exists to avoid applying. The cost is that identical
     // payloads are re-judged in shadow mode, which is also the point of it.
     const cached = config.shadow ? undefined : deps.memo.get(key)
     if (cached !== undefined) {
-      return withNotice(cached, notice(
+      const content = withText(effective, reassemble(chunks, cached.keep, effective, lang))
+      if (content !== undefined) return withNotice(content, notice(
         deps.newMessageId(), exec.name, originalTokens,
-        estimateTokens(textOf(cached)), chunks.length, chunks.length, lang))
+        estimateTokens(textOf(content)), cached.keep.filter(Boolean).length, chunks.length, lang),
+        ...recallReference(),
+        ...(cached.probability === undefined || cached.probability < screenConfig.threshold ? []
+          : [injectionNotice(deps.newMessageId(), exec.name, cached.probability, lang)]))
     }
+
+    const declineBoth = (reason: SkipReason): PostToolDecision => {
+      if (screenPlan) skip(reason, { originalTokens }, 'screen')
+      return skip(reason, { originalTokens })
+    }
+    const apiKey = await resolveApiKey(deps.credentials(), settings.apiKeyEnv)
+    if (!apiKey.ok) return declineBoth('no-key')
+    const grant = deps.budget.tryConsume(agentId, deps.cache.turn(agentId) ?? 0)
+    if (!grant.ok) return declineBoth(grant.reason)
 
     // One request, one question per chunk: parallel sampling is the whole
     // reason this is affordable.
@@ -531,7 +633,31 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
       judged = await deps.backendFor(apiKey.value, model).judge(request, exec.signal)
     } catch (error) {
       const problem = error instanceof JevError ? error.problem : undefined
-      return skip(reasonFromFailure(problem), { originalTokens })
+      return declineBoth(reasonFromFailure(problem))
+    }
+
+    paid = { inputTokens: judged.usage?.inputTokens, model: judged.model, requestedModel: judged.requestedModel }
+    let probability: number | undefined
+    // The injection answer, when this request carried one. A request that paid
+    // for a judgment must not discard it just because pruning declines later,
+    // so the warning is stashed on `pendingWarning` and `skip` picks it up.
+    if (screenPlan === 'ride-along') {
+      const read = readInjection(judged.answers[INJECTION_ID], screenConfig.threshold)
+      deps.ledger.record({
+        ts: deps.now(), agentId, feature: 'screen', backendId: 'jev',
+        model: judged.model, requestedModel: judged.requestedModel,
+        latencyMs: deps.now() - started,
+        // Deliberately no `inputTokens`: this request is already accounted for
+        // by the prune record below, and counting it twice would overstate cost.
+        // An unreadable answer is a skip, never a clearance.
+        outcome: read === undefined ? 'skipped' : 'judged',
+        ...(read === undefined ? { skip: 'malformed-response' as SkipReason } : {}),
+      })
+      probability = read?.probability
+      if (read !== undefined && read.suspect) {
+        pendingWarning = injectionNotice(
+          deps.newMessageId(), exec.name, read.probability, lang)
+      }
     }
 
     // Every chunk's answer must be readable, and this is the one place that can
@@ -548,31 +674,10 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
     const relevance: number[] = []
     for (let i = 0; i < chunks.length; i += 1) {
       const answer = judged.answers[`s${i}`]
-      if (answer === undefined || answer.type !== 'noul') {
+      if (answer === undefined || answer.type !== 'noul' || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
         return skip('malformed-response', { originalTokens })
       }
       relevance.push(answer.noul)
-    }
-
-    // The injection answer, when this request carried one. A request that paid
-    // for a judgment must not discard it just because pruning declines later,
-    // so the warning is stashed on `pendingWarning` and `skip` picks it up.
-    if (screenPlan === 'ride-along') {
-      const read = readInjection(judged.answers[INJECTION_ID], screenConfig.threshold)
-      deps.ledger.record({
-        ts: deps.now(), agentId, feature: 'screen', backendId: 'jev',
-        model: judged.model, requestedModel: judged.requestedModel,
-        latencyMs: deps.now() - started,
-        // Deliberately no `inputTokens`: this request is already accounted for
-        // by the prune record below, and counting it twice would overstate cost.
-        // An unreadable answer is a skip, never a clearance.
-        outcome: read === undefined ? 'skipped' : 'judged',
-        ...(read === undefined ? { skip: 'malformed-response' as SkipReason } : {}),
-      })
-      if (read !== undefined && read.suspect) {
-        pendingWarning = injectionNotice(
-          deps.newMessageId(), exec.name, read.probability, lang)
-      }
     }
 
     // Guard against a payload that only fit because it was never sent: the
@@ -581,7 +686,15 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
       return skip('invalid-request', { originalTokens })
     }
 
-    const { keep, keptTokens } = selectChunks(chunks, relevance, config)
+    const selected = info === undefined ? selectChunks(chunks, relevance, config)
+      : pack(chunks, fuse(bm25(texts, task), relevance), config.maxTokens, info.protect, lang)
+    if (!selected) {
+      const decision = skip('overflow', { originalTokens })
+      return { ...decision, additionalContexts: [...(decision.additionalContexts ?? []),
+        { id: deps.newMessageId(), role: 'user', source: noticeSource('Jev budget'),
+          content: [{ type: 'text', text: t(lang, 'skip.overflow') }] }] }
+    }
+    const { keep, keptTokens } = selected
     const saving = originalTokens === 0 ? 0 : (originalTokens - keptTokens) / originalTokens
     if (saving < config.minSaving) return skip('no-saving', { originalTokens })
 
@@ -613,7 +726,7 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
 
     // Remember the outcome so an identical payload is never sent twice: the
     // same content re-judged would cost latency and expose it again for nothing.
-    deps.memo.set(key, rebuilt)
+    if (!screenPlan || probability !== undefined) deps.memo.set(key, { keep, probability })
 
     // What DSH's own deterministic pruner would have kept on the same input.
     // This is the only way the increment over the existing baseline becomes a
@@ -625,22 +738,6 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
     // the baseline removes nothing here. Only a missing service or a thrown
     // call leaves no number, and that case is labelled so the ledger can say
     // "unmeasured" instead of implying a zero baseline.
-    let baselineKeptTokens: number | undefined
-    let baselineUnavailable: BaselineUnavailable | undefined
-    const baselinePruner = deps.pruner()
-    if (baselinePruner === undefined) {
-      baselineUnavailable = 'no-service'
-    } else {
-      try {
-        const baseline = baselinePruner.pruneContent(effective)
-        baselineKeptTokens = baseline === null
-          ? originalTokens
-          : estimateTokens(textOf(baseline))
-      } catch {
-        baselineUnavailable = 'error'
-      }
-    }
-
     deps.ledger.record({
       ts: deps.now(),
       agentId,
@@ -655,15 +752,14 @@ export function createPruneListener (deps: PruneDeps): PostToolListener {
       keptTokens,
       segments: chunks.length,
       segmentsKept: keep.filter(Boolean).length,
-      ...(baselineKeptTokens === undefined ? {} : { baselineKeptTokens }),
-      ...(baselineUnavailable === undefined ? {} : { baselineUnavailable }),
+      ...baselineFor(),
     })
 
     const keptCount = keep.filter(Boolean).length
     // The injection warning goes last, so it is the most recent thing the model
     // reads about this payload. Both notices coexist: pruning says what was
     // kept, screening says how to read it.
-    return withNotice(rebuilt, notice(
+    return withNotice(rebuilt, ...recallReference(), notice(
       deps.newMessageId(), exec.name, originalTokens, keptTokens, keptCount, chunks.length, lang),
       ...(pendingWarning === undefined ? [] : [pendingWarning]))
   }
