@@ -9,5 +9,5 @@
 #
 # That test recomputes these hashes with `node:crypto`, so no git and no repository
 # are needed, and it also checks that the two sides keep the same structure.
-README.md: 36f3f12c282ca32147cbf32cdb721db94a8dd416
-README.en.md: f2d0f87f8ee69bbb17f03b4717a77bc0c331e55f
+README.md: 60495d0a35088c8f9bf7bf746d5e9f0d23f1fdfd
+README.en.md: 4224afe0d7874cecf5ba0489946198f64602ada4
