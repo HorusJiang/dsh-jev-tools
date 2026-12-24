@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| latest (0.1.x) | ✅ |
+| latest (0.2.x) | ✅ |
 | anything older | ❌ |
 
 This names the release line, not a patch: whatever `package.json` declares is the
@@ -33,14 +33,20 @@ summarised. Everything below is the current behaviour; the README's
 | The judgment ledger under `$DSH_HOME/storages/dsh_jev_tools/` | — |
 | Session logs, conversation history, file paths, and every tool result that was **not** selected for judgment | — |
 | — | **The body of a tool result selected for pruning**, plus the current task text |
-| — | Injection screening: **the fetched page body**, plus the current task text |
+| — | Injection screening uses the page body. Joint pruning also includes the task. |
 | — | Skill suggestion: the current task text, plus skill names and descriptions |
 | — | `jev_ask`'s `state`, and the question text you give it |
 | — | `jev_gate`'s `request` / `claims` / `evidence` / `artifact` |
 
 **With the plugin enabled, tool output and fetched pages leave the machine.** The
-destination is whatever `baseUrl` resolves to. With no key configured the plugin is
-completely inert and makes **no network request at all**.
+destination is whatever `baseUrl` resolves to. With no key configured the plugin makes **no network request**. Local ranking and recall can operate offline.
+Automatic uploads require both feature permission and membership in `upload.tools`.
+All Jev requests are checked for common secrets and case-insensitive `upload.exclude`
+substrings. This heuristic cannot detect every secret. Avoid enabling uploads for
+sensitive tools. A reference sends the result text to the configured endpoint when
+judged. Trust only scoped verification tools, never arbitrary shells or web fetches.
+References are agent- and turn-scoped and expire after five minutes. Source
+provenance cannot prove that a test covers a claim or that files stayed unchanged.
 
 ## How the key is handled
 

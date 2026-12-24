@@ -50,6 +50,10 @@ const CATALOG = {
   'skip.rate-limited': { zh: '触发速率限制', en: 'rate limited' },
   'skip.overloaded': { zh: '服务端暂时过载', en: 'the service is temporarily overloaded' },
   'skip.server': { zh: '服务端错误', en: 'server error' },
+  'skip.timeout': { zh: '请求总超时', en: 'request deadline exceeded' },
+  'skip.circuit-open': { zh: '服务暂时熔断', en: 'circuit open' },
+  'skip.privacy': { zh: '上传策略已拦截', en: 'upload blocked by policy' },
+  'skip.overflow': { zh: '受保护证据超出预算，保留原文', en: 'protected evidence exceeds budget, original retained' },
   'skip.network': { zh: '网络错误', en: 'network error' },
   'skip.malformed-response': { zh: '响应无法解析', en: 'the response could not be parsed' },
   'skip.unknown': { zh: '未知错误', en: 'an unrecognised error' },
@@ -211,6 +215,7 @@ const CATALOG = {
     zh: '  ⚠️ 输入被截断——**不可能**返回 auto：最有价值的证据可能正是被切掉的那一部分。',
     en: '  ⚠️ input was truncated — `auto` is impossible: the most valuable evidence may be the part that was cut',
   },
+  'gate.unverified': { zh: '证据来源未经宿主核验，需复核。', en: 'Unverified evidence source requires review.' },
   'gate.noEvidence': {
     zh: '  未提供 evidence：每条声明都只能得到 not_addressed。',
     en: '  no evidence was supplied: every claim can only come back not_addressed',

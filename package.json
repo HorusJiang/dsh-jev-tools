@@ -1,7 +1,7 @@
 {
   "name": "dsh-jev-tools",
-  "version": "0.1.13",
-  "description": "Gives DeepSeek Harness three automatic Jev judgments — prune oversized tool output, screen fetched pages for injected instructions, suggest which skill to use — plus the jev_ask and jev_gate tools, a persistent judgment ledger, and a /jev-status diagnosis command. Requires a TypeSafe API key; with none configured it is completely inert and makes no network request.",
+  "version": "0.2.0",
+  "description": "Gives DeepSeek Harness three automatic Jev judgments — prune oversized tool output, screen fetched pages for injected instructions, suggest which skill to use — plus the jev_ask and jev_gate tools, a persistent judgment ledger, and a /jev-status diagnosis command. Remote judgments require a TypeSafe key. Optional local ranking and same-turn recall work offline.",
   "icon": "icon.svg",
   "type": "module",
   "main": "lib/index.js",
@@ -50,6 +50,7 @@
     "node": ">=20"
   },
   "scripts": {
+    "benchmark": "npm run build && node scripts/benchmark.mjs",
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
     "pretest": "npm run build",
@@ -59,6 +60,7 @@
     "measure": "node scripts/measure.ts"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-tools": "0.4.0-alpha.1",
     "@types/node": "^26.6.5",
     "typescript": "^7.0.2"
   },
