@@ -123,7 +123,7 @@ export function createJevAskTool (deps: JevAskDeps): ToolDefinitionLike {
             + '{ type: "score", instructions, criteria: [level0, level1, ...] } (2 to 10 levels). '
             + 'For multiple labels that can hold at once, use one `noul` per label instead of a `choice`.',
         },
-        model: { type: 'string', description: 'Override the configured model for this call.' },
+        model: { type: 'string', description: 'Select a model when the configured version is not pinned.' },
       },
       required: ['state', 'questions'],
       additionalProperties: false,
@@ -171,6 +171,9 @@ export function createJevAskTool (deps: JevAskDeps): ToolDefinitionLike {
 
       // Everything the vendor's documentation warns about is checked here,
       // before the content leaves the machine.
+      if (/^jev-\d+\.\d+\.\d+$/.test(settings.model) && request.model && request.model !== settings.model) {
+        return declined('invalid-request', 'The configured model is pinned.', lang, agentId)
+      }
       const violations = validateRequest(request)
       if (violations.length > 0) {
         return declined('invalid-request', violations.map(v => v.detail).join('; '), lang, agentId)

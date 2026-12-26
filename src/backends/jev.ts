@@ -12,6 +12,7 @@
  * @module dsh-jev-tools/backends/jev
  */
 
+import { Circuit, sensitive } from '../policy.js'
 import { postJson, type HttpDeps, type HttpProblem } from '../http.js'
 import { DEFAULT_BASE_URL } from '../config.js'
 import { SYSTEM_ONE_PATH, buildBody, validateRequest, type Violation } from '../request.js'
@@ -32,7 +33,7 @@ export const DEFAULT_TIMEOUT_MS = 10_000
 /** Everything that can go wrong, as a value rather than a message. */
 export type JevProblem =
   | 'invalid-request' | 'unauthorized' | 'bad-request' | 'rate-limited'
-  | 'overloaded' | 'server' | 'network' | 'aborted' | 'malformed-response'
+  | 'timeout' | 'privacy' | 'circuit-open' | 'overloaded' | 'server' | 'network' | 'aborted' | 'malformed-response'
 
 /** A failed judgment. */
 export class JevError extends Error {
@@ -56,6 +57,8 @@ export interface JevBackendOptions {
   readonly model: string
   /** System One API root, a bare host. Defaults to the vendor's own. */
   readonly baseUrl?: string
+  readonly circuit?: Circuit
+  readonly exclude?: readonly string[]
   readonly timeoutMs?: number
   /** Injectable transport, for tests. */
   readonly deps?: HttpDeps
@@ -68,6 +71,7 @@ const PROBLEM_MAP: Readonly<Record<HttpProblem, JevProblem>> = {
   'rate-limited': 'rate-limited',
   overloaded: 'overloaded',
   server: 'server',
+  timeout: 'timeout',
   network: 'network',
   aborted: 'aborted',
 }
@@ -94,11 +98,11 @@ function isNumber (value: unknown): value is number {
  */
 export function classifyAnswer (raw: unknown): Answer | undefined {
   if (!isRecord(raw)) return undefined
-  if (raw.type === 'noul' && isNumber(raw.noul)) {
+  if (raw.type === 'noul' && isNumber(raw.noul) && raw.noul >= 0 && raw.noul <= 1) {
     // A Noul answer carries no `confidence` by design; the value is thresholded directly.
     return { type: 'noul', noul: raw.noul }
   }
-  if (raw.type === 'choice' && typeof raw.choice === 'string' && isRecord(raw.probabilities) && isNumber(raw.confidence)) {
+  if (raw.type === 'choice' && typeof raw.choice === 'string' && isRecord(raw.probabilities) && isNumber(raw.confidence) && raw.confidence >= 0 && raw.confidence <= 1) {
     return {
       type: 'choice',
       choice: raw.choice,
@@ -106,7 +110,7 @@ export function classifyAnswer (raw: unknown): Answer | undefined {
       confidence: raw.confidence,
     }
   }
-  if (raw.type === 'score' && isNumber(raw.score) && isRecord(raw.legend) && isRecord(raw.probabilities) && isNumber(raw.confidence)) {
+  if (raw.type === 'score' && isNumber(raw.score) && isRecord(raw.legend) && isRecord(raw.probabilities) && isNumber(raw.confidence) && raw.confidence >= 0 && raw.confidence <= 1) {
     return {
       type: 'score',
       score: raw.score,
@@ -128,6 +132,7 @@ export function createJevBackend (options: JevBackendOptions): DecisionBackend {
   const baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '')
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const deps = options.deps ?? {}
+  const circuit = options.circuit ?? new Circuit()
 
   return {
     id: 'jev',
@@ -143,23 +148,30 @@ export function createJevBackend (options: JevBackendOptions): DecisionBackend {
       }
 
       const model = request.model ?? options.model
+      const payload = buildBody(request, model)
+      if (sensitive(payload, options.exclude)) throw new JevError('privacy', 'Upload blocked by policy')
+      if (!circuit.enter()) throw new JevError('circuit-open', 'Circuit open')
       const outcome = await postJson({
         url: `${baseUrl}${SYSTEM_ONE_PATH}`,
-        body: buildBody(request, model),
+        body: payload,
         headers: { authorization: `Bearer ${options.apiKey}` },
         signal,
         timeoutMs,
-      }, deps)
+      }, deps).catch(error => { circuit.finish(true); throw error })
 
       if (outcome.kind === 'error') {
+        circuit.finish(['timeout', 'network', 'server', 'overloaded', 'rate-limited'].includes(outcome.problem))
         throw new JevError(PROBLEM_MAP[outcome.problem], outcome.message)
       }
 
       const body = outcome.body
-      if (!isRecord(body) || typeof body.model !== 'string' || !isRecord(body.answers)) {
-        throw new JevError('malformed-response', '响应缺少 model 或 answers 字段')
+      if (!isRecord(body) || typeof body.model !== 'string' || !body.model.trim() || !isRecord(body.answers)
+        || (/^jev-\d+\.\d+\.\d+$/.test(model) && body.model !== model)) {
+        circuit.finish(true)
+        throw new JevError('malformed-response', '响应的 model 或 answers 无效')
       }
 
+      circuit.finish(false)
       const answers: Record<string, Answer> = {}
       const unknownAnswers: string[] = []
       for (const [id, raw] of Object.entries(body.answers)) {

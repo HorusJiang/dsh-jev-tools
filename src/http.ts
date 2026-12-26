@@ -16,7 +16,7 @@
 /** Why a request did not produce a usable response. */
 export type HttpProblem =
   | 'unauthorized' | 'bad-request' | 'rate-limited' | 'overloaded'
-  | 'server' | 'network' | 'aborted'
+  | 'timeout' | 'server' | 'network' | 'aborted'
 
 /** A usable response. */
 export interface HttpOk {
@@ -102,8 +102,8 @@ export function parseRetryAfter (headers: Headers): number | undefined {
 
 /** Classify a non-2xx status. */
 function problemFor (status: number): HttpProblem {
-  if (status === 401) return 'unauthorized'
-  if (status === 422) return 'bad-request'
+  if (status === 401 || status === 403) return 'unauthorized'
+  if (status >= 400 && status < 500 && status !== 429) return 'bad-request'
   if (status === 429) return 'rate-limited'
   if (status === 529) return 'overloaded'
   return 'server'
@@ -117,6 +117,41 @@ function problemFor (status: number): HttpProblem {
  * @returns a usable body, or the classification of the failure.
  */
 export async function postJson (request: PostRequest, deps: HttpDeps = {}): Promise<HttpOutcome> {
+  const deadline = AbortSignal.timeout(request.timeoutMs)
+  const signal = AbortSignal.any([request.signal, deadline])
+  const result = await attemptPost({ ...request, signal }, deps)
+  if (signal.aborted) {
+    const cancelled = request.signal.aborted
+    return { kind: 'error', problem: cancelled ? 'aborted' : 'timeout',
+      message: cancelled ? 'Cancelled' : 'Request deadline exceeded',
+      attempt: result.kind === 'error' ? result.attempt : 1 }
+  }
+  return result
+}
+
+async function decode (response: Response, attempt: number): Promise<HttpOutcome> {
+  if (response.ok) {
+    let body: unknown
+    try {
+      body = await response.json()
+    } catch (error) {
+      return { kind: 'error', problem: 'server', message: `响应不是合法 JSON：${String(error)}`, status: response.status, attempt }
+    }
+    return { kind: 'ok', status: response.status, body }
+  }
+
+  const problem = problemFor(response.status)
+  const detail = await readErrorDetail(response)
+  return {
+    kind: 'error',
+    problem,
+    message: detail === '' ? `HTTP ${response.status}` : `HTTP ${response.status}：${detail}`,
+    status: response.status,
+    attempt,
+  }
+}
+
+async function attemptPost (request: PostRequest, deps: HttpDeps): Promise<HttpOutcome> {
   const doFetch = deps.fetchImpl ?? fetch
   const sleep = deps.sleep ?? defaultSleep
   let attempt = 0
@@ -128,17 +163,13 @@ export async function postJson (request: PostRequest, deps: HttpDeps = {}): Prom
     }
     attempt += 1
 
-    // A per-attempt timeout that also honours the caller's cancellation.
-    const timeout = AbortSignal.timeout(request.timeoutMs)
-    const combined = AbortSignal.any([request.signal, timeout])
-
     let response: Response
     try {
       response = await doFetch(request.url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...request.headers },
         body: JSON.stringify(request.body),
-        signal: combined,
+        signal: request.signal, redirect: 'error',
       })
     } catch (error) {
       if (request.signal.aborted) {
@@ -151,26 +182,10 @@ export async function postJson (request: PostRequest, deps: HttpDeps = {}): Prom
       continue
     }
 
-    if (response.ok) {
-      let body: unknown
-      try {
-        body = await response.json()
-      } catch (error) {
-        return { kind: 'error', problem: 'server', message: `响应不是合法 JSON：${String(error)}`, status: response.status, attempt }
-      }
-      return { kind: 'ok', status: response.status, body }
-    }
-
-    const problem = problemFor(response.status)
-    const detail = await readErrorDetail(response)
-    last = {
-      kind: 'error',
-      problem,
-      message: detail === '' ? `HTTP ${response.status}` : `HTTP ${response.status}：${detail}`,
-      status: response.status,
-      attempt,
-    }
-
+    const result = await decode(response, attempt)
+    if (result.kind === 'ok') return result
+    last = result
+    const problem = result.problem
     const limit = RETRY_LIMIT[problem]
     if (limit === undefined || attempt > limit) return last
     await backoff(sleep, attempt, parseRetryAfter(response.headers), request.signal)
