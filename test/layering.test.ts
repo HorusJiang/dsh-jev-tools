@@ -38,6 +38,8 @@ const SRC = fileURLToPath(new URL('../src', import.meta.url))
 const LAYERS: Record<string, number> = {
   // 0 — foundation: no internal dependencies at all.
   'backends/types': 0,
+  rank: 0,
+  policy: 0,
   budget: 0,
   calibrate: 0,
   config: 0,
@@ -54,6 +56,7 @@ const LAYERS: Record<string, number> = {
   credentials: 1,
   degrade: 1,
   notify: 1,
+  results: 1,
   request: 1,
   'features/screen': 1,
 

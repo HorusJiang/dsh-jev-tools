@@ -5,8 +5,7 @@
  *   1. semantic pruning of oversized tool results  (tools/post-execute)
  *   2. skill suggestion when the catalog is large   (agent/pre-step, advisory only)
  *
- * Both are inert until a `TYPESAFE_API_KEY` resolves. With no key the plugin
- * still mounts, makes no network request, and every entry point reports why.
+ * Remote judgments require a key. Local ranking and recall are opt-in.
  *
  * Stage status: S0–S12 all done. The judgment ledger persists through
  * `storageDomain` when the profile has it (see `src/ledger-domain.ts`) and
@@ -22,9 +21,11 @@ import { createGatedLedger, createLazyLedger } from './ledger.js'
 import { createDomainLedger, ledgerDomainSpec } from './ledger-domain.js'
 import { createMemo } from './memo.js'
 import { createDegradeNotices, createDegradeNoticeListener } from './notify.js'
+import { createResults, recallTool } from './results.js'
+import { Circuit } from './policy.js'
 import { createJevBackend } from './backends/jev.js'
 import type { DecisionBackend } from './backends/types.js'
-import { createPruneListener } from './features/prune.js'
+import { createPruneListener, type PruneMemo } from './features/prune.js'
 import { createSkillSuggestListener } from './features/skill-suggest.js'
 import { registerStatusCommand } from './status.js'
 import { createJevAskTool } from './tools/jev-ask.js'
@@ -67,13 +68,15 @@ export function settings (): JevSettings | undefined {
  *   bundle row declares no `config:`.
  */
 export function apply (ctx: PluginContext, entry?: unknown): void {
-  current = resolveSettings(entry)
+  const settings = resolveSettings(entry)
+  current = settings
 
   // Per-agent state. All of these bound their own growth, because the host is
   // long-lived and every session creates an agent.
   const cache = createContextCache()
+  const results = createResults(agent => cache.turn(agent))
   const budget = createBudget(current.prune.perTurnLimit, current.sessionCallLimit)
-  const memo = createMemo<readonly unknown[]>(256)
+  const memo = createMemo<PruneMemo>(256)
 
   // Where a capability that cannot judge at all — no key, or a key the endpoint
   // refuses — leaves a mark the session can see. Fail-open hides those two
@@ -92,7 +95,7 @@ export function apply (ctx: PluginContext, entry?: unknown): void {
   const lazyLedger = createLazyLedger()
   const ledger = createGatedLedger(
     lazyLedger.ledger,
-    () => (current ?? resolveSettings(entry)).ledger.enabled
+    () => settings.ledger.enabled
   )
 
   // Services are captured, never assumed: any of them may be absent.
@@ -112,8 +115,9 @@ export function apply (ctx: PluginContext, entry?: unknown): void {
    * a 401 against the default host, and because every capability here is
    * fail-open, that 401 would look like a plugin doing nothing.
    */
+  const circuit = new Circuit()
   const backendFor = (apiKey: string, model: string): DecisionBackend =>
-    createJevBackend({ apiKey, model, baseUrl: (current ?? resolveSettings(entry)).baseUrl })
+    createJevBackend({ apiKey, model, circuit, exclude: settings.upload.exclude, baseUrl: settings.baseUrl })
 
   ctx.inject(['storageDomain'], (scope: ServiceScope) => {
     const facility = scope.storageDomain
@@ -157,13 +161,14 @@ export function apply (ctx: PluginContext, entry?: unknown): void {
   })
 
   ctx.on('tools/post-execute', createPruneListener({
-    settings: () => current ?? resolveSettings(entry),
+    settings: () => settings,
     credentials: () => credentials,
     backendFor,
     pruner: () => pruner,
     cache,
     budget,
     memo,
+    results,
     ledger,
     notices,
     now: () => Date.now(),
@@ -176,7 +181,7 @@ export function apply (ctx: PluginContext, entry?: unknown): void {
   // the final thing the step says.
   ctx.on('agent/pre-step', createDegradeNoticeListener({
     notices,
-    settings: () => current ?? resolveSettings(entry),
+    settings: () => settings,
     cache,
     newMessageId: () => `jev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
   }))
@@ -184,7 +189,7 @@ export function apply (ctx: PluginContext, entry?: unknown): void {
   // Advisory only: this listener appends a notice to the step's messages and
   // never rejects, so a wrong suggestion costs a line of prompt, not a step.
   ctx.on('agent/pre-step', createSkillSuggestListener({
-    settings: () => current ?? resolveSettings(entry),
+    settings: () => settings,
     credentials: () => credentials,
     backendFor,
     skills: () => skills,
@@ -204,13 +209,17 @@ export function apply (ctx: PluginContext, entry?: unknown): void {
     const tools = scope.tools
     if (tools === undefined) return
     const shared = {
-      settings: () => current ?? resolveSettings(entry),
+      evidence: results.evidence,
+      settings: () => settings,
       credentials: () => credentials,
       backendFor,
       cache,
       budget,
       ledger,
       now: () => Date.now(),
+    }
+    if (settings.enabled && settings.recall) {
+      try { tools.register(recallTool(results)) } catch (error) { ctx.logger?.warn('jev_recall unavailable', error) }
     }
     for (const [label, create] of [
       ['jev_ask', createJevAskTool],
@@ -226,7 +235,7 @@ export function apply (ctx: PluginContext, entry?: unknown): void {
   })
 
   registerStatusCommand(ctx, {
-    settings: () => current ?? resolveSettings(entry),
+    settings: () => settings,
     credentials: () => credentials,
     cache,
     budget,

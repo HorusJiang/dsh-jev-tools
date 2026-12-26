@@ -71,6 +71,7 @@ function texts (decision: PostToolDecision): string {
  * `injection` is `undefined` to simulate an answer that never arrived.
  */
 function harness (options: {
+  omitFirst?: boolean
   injection?: number
   relevance?: number
   screen?: Record<string, unknown>
@@ -97,6 +98,7 @@ function harness (options: {
             if (options.injection !== undefined) answers[id] = { type: 'noul', noul: options.injection }
             continue
           }
+          if (options.omitFirst && id === 's0') continue
           answers[id] = { type: 'noul', noul: options.relevance ?? 0 }
         }
         return {
@@ -336,4 +338,46 @@ test('the threshold is the configured number, not a hard-coded one', async () =>
   cache2.remember('agent-1', 'summarise the fetched page')
   const loose = await lenient(FETCH, { isError: false, content }, accept)
   assert.match(texts(loose), /instructions addressed to an AI/)
+})
+
+test('a cached decision repeats the warning without spending quota', async () => {
+  const { listener, cache, requests } = harness({ injection: 0.99, prune: { perTurnLimit: 1 } })
+  cache.remember('agent-1', 'summarise the fetched page')
+  for (const id of [1, 2]) {
+    const content = [{ type: 'text', text: payload(30) }, { type: 'image', id }]
+    const decision = await listener(FETCH, { isError: false, content }, accept)
+    assert.match(texts(decision), /instructions addressed to an AI/)
+    assert.equal((decision as { content: unknown[] }).content.at(-1), content[1])
+  }
+  assert.equal(requests.length, 1)
+})
+
+test('missing, vague, single-chunk and partially unreadable relevance still warn', async () => {
+  for (const [task, text] of [['', payload(30)], ['ok', payload(30)], ['read the page', 'x'.repeat(9000)], ['read the page', payload(30)]]) {
+    const { listener, cache, requests } = harness({ injection: 0.99, omitFirst: true })
+    if (task) cache.remember('agent-1', task)
+    const decision = await listener(FETCH, { isError: false, content: [{ type: 'text', text }] }, accept)
+    assert.match(texts(decision), /instructions addressed to an AI/)
+    assert.equal(requests.length, 1)
+  }
+})
+
+test('hybrid exact route keeps the independent screen and protects evidence', async () => {
+  const { listener, cache, requests } = harness({ injection: 0.99, prune: { strategy: 'hybrid', maxTokens: 1024 } })
+  cache.remember('agent-1', 'look up parseConfig')
+  const content = [{ type: 'text', text: payload(30).replace('seg12', 'parseConfig').replace('seg15', 'error') }]
+  const d = await listener(FETCH, { isError: false, content }, accept)
+  assert.deepEqual(Object.keys(requests[0].questions), [INJECTION_ID])
+  assert.match(texts(d), /instructions addressed to an AI/)
+  const text = (d as any).content[0].text
+  assert.match(text, /parseConfig/)
+  assert.match(text, /error/)
+  assert.ok(text.length < 4096)
+})
+
+test('sensitive tool arguments block both judgments', async () => {
+  const { listener, requests } = harness({ injection: 0.99 })
+  await listener({ ...FETCH, arguments: { path: 'conf/.env.production' } },
+    { isError: false, content: [{ type: 'text', text: payload(30) }] }, accept)
+  assert.equal(requests.length, 0)
 })

@@ -210,3 +210,41 @@ test('the documented counterexample parses as the two disagreeing answers it is'
   assert.equal(choice?.type === 'choice' && choice.choice, 'no')
   assert.equal(choice?.type === 'choice' && choice.probabilities.yes, 0.01)
 })
+
+test('one deadline covers retry-after and prevents a second request', async () => {
+  const f = scripted([json({}, 429, { 'retry-after': '60' })])
+  const r = await postJson({ url: 'https://example.org', body: {}, headers: {},
+    timeoutMs: 25, signal: new AbortController().signal }, { fetchImpl: f.impl })
+  assert.equal(r.problem, 'timeout')
+  assert.equal(f.calls(), 1)
+})
+
+test('pinned model, privacy and circuit are enforced across retries', async () => {
+  const f = scripted([json({}, 503)])
+  const backend = createJevBackend({ model: 'jev-1.16.0', apiKey: 'fake', exclude: ['internal.only'],
+    deps: { fetchImpl: f.impl, sleep: async () => {} } })
+  const signal = new AbortController().signal
+  for (const state of ['INTERNAL.ONLY', { password: 'abc' }, 'Bearer abc123456789']) {
+    await assert.rejects(backend.judge({ ...REQUEST, state }, signal), { problem: 'privacy' })
+  }
+  assert.equal(f.calls(), 0)
+  for (let i = 0; i < 3; i++) await assert.rejects(backend.judge(REQUEST, signal), { problem: 'server' })
+  const before = f.calls()
+  await assert.rejects(backend.judge(REQUEST, signal), { problem: 'circuit-open' })
+  assert.equal(f.calls(), before)
+})
+
+test('a pinned model reaches the wire and an unexpected responder is rejected', async () => {
+  let actual = 'jev-1.16.0'
+  const backend = createJevBackend({ model: actual, apiKey: 'test', deps: {
+    fetchImpl: async (_, init) => {
+      assert.equal(JSON.parse(String(init?.body)).model, 'jev-1.16.0')
+      assert.equal(init?.redirect, 'error')
+      return json({ model: actual, answers: { refund: { type: 'noul', noul: 0.9 } } })
+    },
+  } })
+  const signal = new AbortController().signal
+  assert.equal((await backend.judge(REQUEST, signal)).model, actual)
+  actual = 'jev-1.13.0'
+  await assert.rejects(backend.judge(REQUEST, signal), { problem: 'malformed-response' })
+})

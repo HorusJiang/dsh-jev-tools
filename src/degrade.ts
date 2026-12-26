@@ -36,6 +36,7 @@ export type SkipReason =
   | 'rate-limited' // 429
   | 'overloaded' // 529
   | 'server' // 5xx or an unreadable success body
+  | 'timeout' | 'circuit-open' | 'privacy' | 'overflow'
   | 'network' // transport failure
   | 'malformed-response' // a 200 this client cannot read
   | 'unknown' // a thrown error with no classification

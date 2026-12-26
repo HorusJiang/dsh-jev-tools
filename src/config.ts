@@ -94,10 +94,15 @@ export interface JevSettings {
   /** System One API root, a bare host. The vendor's own path is appended to it. */
   baseUrl: string
   /** Jev model id, an alias or a pinned version. The response's own `model` is what gets recorded. */
+  upload: { tools: string[], exclude: string[] }
+  recall: boolean
+  trustedTools: string[]
   model: string
   /** Hard ceiling on judgments per session, across every capability. */
   sessionCallLimit: number
   prune: {
+    strategy: 'legacy' | 'bm25' | 'hybrid'
+    maxTokens: number
     enabled: boolean
     /** Estimated-token floor below which a result is not worth judging. */
     minTokens: number
@@ -171,6 +176,12 @@ export const Config = Schema.object({
     .default(DEFAULT_BASE_URL)
     .volatile()
     .description(`System One 判定端点，填裸主机名（例如 https://jev.example.com）。默认 ${DEFAULT_BASE_URL}；自建的 Jev 兼容服务、或在前面挡了一层网关的部署都要改这里——端点写死会让这些部署的请求发去默认主机，而本插件是 fail-open 的，失败看起来就像什么都没发生。路径 /v1/systemone 由插件追加，不要写进这里。`),
+  upload: Schema.object({
+    tools: Schema.array(Schema.string()).default([...DEFAULT_TOOL_ALLOWLIST]),
+    exclude: Schema.array(Schema.string()).default([]),
+  }).description('自动上传工具白名单及额外禁止上传的文本片段'),
+  recall: Schema.boolean().default(false).description('在当前轮次短暂保留可回取的原始文本'),
+  trustedTools: Schema.array(Schema.string()).default([]).description('允许为交付闸门提供证据的本地验证工具'),
   model: Schema.string()
     .default('jev-latest')
     .volatile()
@@ -180,6 +191,8 @@ export const Config = Schema.object({
     .description('单个会话的最大判定次数（所有能力合计）。超出后原样放行并给出说明，不会静默。'),
 
   prune: Schema.object({
+    strategy: Schema.union(['legacy', 'bm25', 'hybrid']).default('legacy'),
+    maxTokens: Schema.number().min(1).default(2048),
     enabled: Schema.boolean().default(true).volatile()
       .description('自动剪掉工具结果中与当前任务无关的部分。'),
     minTokens: Schema.number().default(2000)

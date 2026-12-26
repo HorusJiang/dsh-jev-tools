@@ -100,7 +100,7 @@ export interface InjectionRead {
 export function readInjection (answer: Answer | undefined, threshold: number): InjectionRead | undefined {
   if (answer === undefined || answer.type !== 'noul') return undefined
   const probability = answer.noul
-  if (!Number.isFinite(probability)) return undefined
+  if (!Number.isFinite(probability) || probability < 0 || probability > 1) return undefined
   return { probability, suspect: probability >= threshold }
 }
 

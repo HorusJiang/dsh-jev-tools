@@ -11,6 +11,7 @@ This project is pre-1.0: a minor version may contain a breaking change, and the
 
 | Version | Date | State | Summary |
 |---|---|---|---|
+| `0.2.0` | 2026-12-24 | **published** | Evidence checks, independent screening and opt-in ranking |
 | `0.1.13` | 2026-09-30 | **published** | The plugin icon: a checklist that becomes a decision path. |
 | `0.1.12` | 2026-09-30 | **published** | The settings card finally reads and writes its own settings: mount row id, `.volatile()` markers, the `configForms` seam, and idempotent resolution, fixed together. |
 | `0.1.11` | 2026-09-30 | **published** | The judgment endpoint and model are finally editable in the configuration card: both settings have existed since 0.1.6, and the card had never drawn them. |
@@ -27,6 +28,12 @@ This project is pre-1.0: a minor version may contain a breaking change, and the
 | `0.1.0` | 2026-09-20 | **published** | The first release, containing everything described below. |
 
 Published on npm: `npm i dsh-jev-tools`. It can also be installed from the repository checkout.
+
+## [0.2.0] — 2026-12-24
+
+### Evidence checks, independent screening and opt-in ranking
+
+Missing evidence never passes. Pasted text requires review. Configure trusted verification tools for automatic decisions. Screening survives cached and partial pruning results. Requests share a ten-second deadline across retries, and three transient failures open a 30-second circuit. Adds upload controls, optional recall, BM25 and hybrid ranking, pinned model checks and offline replay for #2. No live Jev quality claim.
 
 ## [0.1.13] — 2026-09-30
 
